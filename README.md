@@ -1,6 +1,6 @@
 # Enchantia Asset Explorer and Game Player
 
-Explore or play the DOS edition of *Curse of Enchantia* (Core Design, 1992). [Asset Explorer](https://vorticoncmdr.github.io/re-enchantia/) and [Game Player](https://vorticoncmdr.github.io/re-enchantia/game.html) read the original binary files in memory. Neither writes to the game directory.
+Explore or play the DOS edition of *Curse of Enchantia* (Core Design, 1992). [Asset Explorer](https://www.decompile.tools/re-enchantia/) and [Game Player](https://www.decompile.tools/re-enchantia/game.html) read the original binary files in memory. Neither writes to the game directory.
 
 Bring your own copy of the game. On GitHub Pages, choose the installation folder containing `CURSE.EXE` and `DATA`. The browser reads the files locally.
 
@@ -74,4 +74,4 @@ Valentin Pletzer’s original code for the explorer, player, Rust runtime and re
 
 The MIT grant excludes *Curse of Enchantia*, its game data and assets, and the reconstructed game code and tables in [re/asm](re/asm), including their translated forms. Those materials remain the property of their respective rights holders. This is an independent research project.
 
-Third-party libraries, fonts and icons retain their own licenses. See the [audio notice](public/NOTICE.txt) and the [dependency notices](https://vorticoncmdr.github.io/re-enchantia/THIRD-PARTY.txt) included in the site build.
+Third-party libraries, fonts and icons retain their own licenses. See the [audio notice](public/NOTICE.txt) and the [dependency notices](https://www.decompile.tools/re-enchantia/THIRD-PARTY.txt) included in the site build.
