@@ -1,0 +1,34 @@
+; Each initialized and uninitialized contribution has a separate alignment.
+.8086
+PROBETXT SEGMENT PARA PUBLIC 'CODE'
+ASSUME CS:PROBETXT
+PUBLIC near_target
+    db 3 DUP (90h)
+near_target PROC NEAR
+    ret
+near_target ENDP
+PROBETXT ENDS
+
+FARCODE SEGMENT PARA PUBLIC 'CODE'
+ASSUME CS:FARCODE
+PUBLIC far_target
+    db 2 DUP (90h)
+far_target PROC FAR
+    retf
+far_target ENDP
+FARCODE ENDS
+
+DATAEND SEGMENT PARA PUBLIC 'DATA'
+PUBLIC datum
+    db 3 DUP (0B6h)
+datum dw 1234h, 5678h
+DATAEND ENDS
+
+BSSAREA SEGMENT PARA PUBLIC 'BSS'
+    db 30 DUP (?)
+BSSAREA ENDS
+
+STACKSEG SEGMENT PARA STACK 'STACK'
+    db 100h DUP (?)
+STACKSEG ENDS
+END

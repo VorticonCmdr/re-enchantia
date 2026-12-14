@@ -1,0 +1,15 @@
+include globals.inc
+include introdat.inc
+include tracks.inc
+include slots.inc
+include objects.inc
+include items.inc
+include motions.inc
+include maps.inc
+include banks.inc
+include effects.inc
+include animdat.inc
+include devices.inc
+include frames.inc
+include menudat.inc
+include ordering.inc

@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
-"""
-Bidirectional 16-bit OMF-to-MZ byte-exact verifier with full FIXUPP semantics,
-rel16 displacement math, inline addend handling, and a mutation test suite.
-"""
+"""Compare a 16-bit OMF contribution against the bytes and loader sites in an MZ image."""
 
 from __future__ import annotations
 
 import struct
-import unittest
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Dict, List, Optional, Set, Tuple
+from typing import List, Mapping, Set, Tuple
 
+from omf_records import OmfFixup, OmfModule, parse_omf_obj
 
-# ============================================================================
-# 1. Data Models & Verdict Types
-# ============================================================================
 
 class VerdictStatus(Enum):
     MATCH = "MATCH"
@@ -25,414 +20,441 @@ class VerdictStatus(Enum):
 
 @dataclass(frozen=True)
 class SymbolBinding:
-    """Known target address for a symbol in the original MZ executable."""
-    segment: int   # Logical segment (relative to MZ load image base)
-    offset: int    # 16-bit offset within segment
+    """Linked address of a symbol, object contribution or group.
+
+    ``segment:offset`` specifies the target. For a symbol whose PUBDEF selects a
+    different frame, ``frame_segment`` supplies that frame's segment value.
+    Absolute symbols and segments use ``relocatable=False``.
+    """
+
+    segment: int
+    offset: int
+    relocatable: bool = True
+    frame_segment: int | None = None
+
+    def __post_init__(self) -> None:
+        if not (0 <= self.segment <= 0xFFFF and 0 <= self.offset <= 0xFFFF):
+            raise ValueError(f"Invalid 16-bit binding {self.segment:X}:{self.offset:X}")
+        if self.frame_segment is not None and not 0 <= self.frame_segment <= 0xFFFF:
+            raise ValueError(f"Invalid 16-bit frame segment {self.frame_segment:X}")
+
+    @property
+    def linear(self) -> int:
+        return self.segment * 16 + self.offset
 
 
 @dataclass(frozen=True)
 class RoutineSpec:
-    """Manifest entry for a single target routine in the MZ executable."""
     name: str
-    segment: int       # Logical CS segment in MZ load image
-    offset: int        # Routine start IP within CS
-    length: int        # Independently verified byte length
-
-
-@dataclass(frozen=True)
-class OmfFixup:
-    """Full OMF86 FIXUPP subrecord metadata bound to a routine-relative offset."""
-    offset: int                  # Byte offset within the routine's code buffer
-    loc: int                     # 0=LOBYTE, 1/5=OFFSET(16), 2=BASE(16), 3=PTR(16:16)
-    is_seg_relative: bool        # M bit: True=segment-relative, False=self-relative
-    frame_method: int            # 0..5
-    frame_datum: Optional[int]   # Index if F=0 and method in (0,1,2)
-    target_method: int           # 0..3 (0=SEGDEF, 1=GRPDEF, 2=EXTDEF, 3=FRAME)
-    target_datum: int            # 1-based index
-    displacement: int            # Explicit FIXUPP target displacement (unsigned 16-bit)
-    symbol_name: Optional[str]   # Resolved EXTDEF name (if target_method == 2)
+    segment: int
+    offset: int
+    length: int
 
     @property
-    def width(self) -> int:
-        if self.loc == 0:
-            return 1
-        if self.loc in (1, 2, 5):
-            return 2
-        if self.loc == 3:
-            return 4
-        return 0
-
-
-@dataclass
-class OmfModule:
-    """Parsed 16-bit OMF object module."""
-    lnames: List[str] = field(default_factory=list)       # 1-based via index - 1
-    segdefs: List[str] = field(default_factory=list)      # Segment names (1-based)
-    extdefs: List[str] = field(default_factory=list)      # External names (1-based)
-    pubdefs: Dict[str, Tuple[int, int]] = field(default_factory=dict)  # name -> (seg_idx, off)
-    seg_data: Dict[int, bytearray] = field(default_factory=dict)       # seg_idx -> bytes
-    seg_fixups: Dict[int, List[OmfFixup]] = field(default_factory=dict)
+    def image_offset(self) -> int:
+        return self.segment * 16 + self.offset
 
 
 @dataclass
 class MzImage:
-    """Indexed MS-DOS MZ executable."""
     header_bytes: int
     load_image: bytes
-    reloc_offsets: Set[int]  # Load-image byte offsets of every 16-bit segment relocation
+    reloc_offsets: Set[int]
+    reloc_records: tuple[tuple[int, int], ...] = ()  # Ordered (segment, offset) pairs.
 
-    def slice_routine(self, spec: RoutineSpec) -> Tuple[bytes, Set[int]]:
-        """Return (target_bytes, slice_relative_reloc_offsets) for a routine."""
-        start = (spec.segment << 4) + spec.offset
+    def slice_routine(self, spec: RoutineSpec) -> tuple[bytes, set[int]]:
+        """Return the bytes and relative word starts for all intersecting relocations."""
+        start = spec.image_offset
         end = start + spec.length
-        if start < 0 or end > len(self.load_image):
-            raise ValueError(f"Routine {spec.name} out of MZ load-image bounds")
-        relocs = {r - start for r in self.reloc_offsets if start <= r < end}
-        return self.load_image[start:end], relocs
+        if (not 0 <= spec.segment <= 0xFFFF or not 0 <= spec.offset <= 0xFFFF
+                or spec.length < 0 or spec.offset + spec.length > 0x10000 or end > len(self.load_image)):
+            raise ValueError(f"Routine {spec.name} out of MZ load-image or segment bounds")
+        return self.load_image[start:end], {offset - start for offset in self.reloc_offsets
+                                           if start < end and start - 1 <= offset < end}
+
+    def _relocation_counts(self, spec: RoutineSpec) -> Counter[int]:
+        start = spec.image_offset
+        end = start + spec.length
+        if start == end:
+            return Counter()
+        offsets = ((seg * 16 + off for seg, off in self.reloc_records)
+                   if self.reloc_records else self.reloc_offsets)
+        return Counter(offset - start for offset in offsets if start - 1 <= offset < end)
 
 
 @dataclass
 class VerificationResult:
     status: VerdictStatus
-    reasons: List[str] = field(default_factory=list)
-    diagnostics: List[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+    diagnostics: list[str] = field(default_factory=list)
 
-
-# ============================================================================
-# 2. MZ Executable Parser
-# ============================================================================
 
 def parse_mz_exe(data: bytes) -> MzImage:
-    """Parse an MS-DOS MZ executable header and relocation table."""
+    """Parse a standalone DOS MZ image and preserve the original relocation directory."""
     if len(data) < 28 or data[:2] not in (b"MZ", b"ZM"):
         raise ValueError("Not a valid MZ executable")
+    final_page, pages, reloc_count, paragraphs = struct.unpack_from("<HHHH", data, 2)
+    table_start = struct.unpack_from("<H", data, 24)[0]
+    if not pages or final_page >= 512:
+        raise ValueError("Invalid MZ page count or final-page length")
+    image_end = (pages - 1) * 512 + (final_page or 512)
+    header_end = paragraphs * 16
+    if not 28 <= header_end <= image_end:
+        raise ValueError("Invalid MZ header size for the declared executable length")
+    if image_end > len(data):
+        raise ValueError("MZ page count declares bytes past end of file")
+    if image_end < len(data):
+        raise ValueError(f"MZ file contains {len(data) - image_end} trailing byte(s) beyond its declared length")
+    table_end = table_start + reloc_count * 4
+    if table_end > header_end or (table_start < 28 and (reloc_count or table_start)):
+        raise ValueError("MZ relocation table lies outside the header")
 
-    e_crlc, e_cparhdr = struct.unpack_from("<HH", data, 6)
-    e_lfarlc = struct.unpack_from("<H", data, 24)[0]
-    header_bytes = e_cparhdr * 16
-
-    if header_bytes > len(data):
-        raise ValueError("MZ header size exceeds file length")
-
-    reloc_offsets: Set[int] = set()
-    for i in range(e_crlc):
-        entry_pos = e_lfarlc + i * 4
-        if entry_pos + 4 > len(data):
-            raise ValueError("MZ relocation table truncated")
-        off, seg = struct.unpack_from("<HH", data, entry_pos)
-        reloc_offsets.add((seg << 4) + off)
-
-    return MzImage(
-        header_bytes=header_bytes,
-        load_image=data[header_bytes:],
-        reloc_offsets=reloc_offsets,
-    )
-
-
-# ============================================================================
-# 3. OMF86 (.OBJ) Parser
-# ============================================================================
-
-def _read_index(buf: bytes, pos: int) -> Tuple[int, int]:
-    b0 = buf[pos]
-    if b0 & 0x80:
-        return (((b0 & 0x7F) << 8) | buf[pos + 1]), pos + 2
-    return b0, pos + 1
+    image = data[header_end:image_end]
+    records = []
+    sites = set()
+    for pos in range(table_start, table_end, 4):
+        offset, segment = struct.unpack_from("<HH", data, pos)
+        site = segment * 16 + offset
+        if site + 2 > len(image):
+            raise ValueError(f"MZ relocation {segment:04X}:{offset:04X} at file 0x{pos:X} lies outside the load image")
+        records.append((segment, offset))
+        sites.add(site)
+    return MzImage(header_end, image, sites, tuple(records))
 
 
-def _read_string(buf: bytes, pos: int) -> Tuple[str, int]:
-    n = buf[pos]
-    return buf[pos + 1 : pos + 1 + n].decode("ascii", errors="replace"), pos + 1 + n
+@dataclass(frozen=True)
+class _Frame:
+    segment: int
+    relocatable: bool
+
+    @property
+    def linear(self) -> int:
+        return self.segment * 16
 
 
-def parse_omf_obj(data: bytes) -> OmfModule:
-    """Parse relevant 16-bit OMF records (LNAMES, SEGDEF, EXTDEF, PUBDEF, LEDATA, FIXUPP)."""
-    mod = OmfModule()
-    pos = 0
-    last_ledata_seg: Optional[int] = None
-    last_ledata_off: int = 0
-
-    while pos + 3 <= len(data):
-        rec_type = data[pos]
-        rec_len = struct.unpack_from("<H", data, pos + 1)[0]
-        rec_start = pos + 3
-        rec_end = rec_start + rec_len - 1  # Exclude trailing checksum byte
-        if rec_end + 1 > len(data):
-            raise ValueError(f"Truncated OMF record 0x{rec_type:02X} at 0x{pos:X}")
-
-        payload = data[rec_start:rec_end]
-        p = 0
-
-        if rec_type == 0x96:  # LNAMES
-            while p < len(payload):
-                name, p = _read_string(payload, p)
-                mod.lnames.append(name)
-
-        elif rec_type == 0x98:  # SEGDEF (16-bit)
-            acbp = payload[p]
-            p += 1
-            alignment = (acbp >> 5) & 0x07
-            if alignment == 0:
-                p += 3  # Absolute frame (2) + offset (1)
-            p += 2  # Segment length (2)
-            seg_name_idx, p = _read_index(payload, p)
-            seg_name = mod.lnames[seg_name_idx - 1] if 1 <= seg_name_idx <= len(mod.lnames) else ""
-            mod.segdefs.append(seg_name)
-
-        elif rec_type == 0x8C:  # EXTDEF
-            while p < len(payload):
-                name, p = _read_string(payload, p)
-                _, p = _read_index(payload, p)  # type index
-                mod.extdefs.append(name)
-
-        elif rec_type == 0x90:  # PUBDEF (16-bit)
-            _, p = _read_index(payload, p)  # base group
-            base_seg, p = _read_index(payload, p)
-            if base_seg == 0:
-                p += 2  # base frame
-            while p < len(payload):
-                name, p = _read_string(payload, p)
-                pub_off = struct.unpack_from("<H", payload, p)[0]
-                p += 2
-                _, p = _read_index(payload, p)  # type index
-                mod.pubdefs[name] = (base_seg, pub_off)
-
-        elif rec_type == 0xA0:  # LEDATA (16-bit)
-            seg_idx, p = _read_index(payload, p)
-            data_off = struct.unpack_from("<H", payload, p)[0]
-            p += 2
-            chunk = payload[p:]
-
-            buf = mod.seg_data.setdefault(seg_idx, bytearray())
-            needed = data_off + len(chunk)
-            if len(buf) < needed:
-                buf.extend(b"\x00" * (needed - len(buf)))
-            buf[data_off:needed] = chunk
-
-            last_ledata_seg = seg_idx
-            last_ledata_off = data_off
-
-        elif rec_type == 0x9C:  # FIXUPP (16-bit)
-            if last_ledata_seg is None:
-                raise ValueError("FIXUPP encountered without preceding LEDATA")
-            while p < len(payload):
-                b0 = payload[p]
-                if (b0 & 0x80) == 0:
-                    # THREAD subrecord: skip (not used in minimal explicit fixups)
-                    p += 1
-                    method = (b0 >> 2) & 0x07
-                    is_frame = (b0 >> 6) & 1
-                    if (is_frame and method in (0, 1, 2)) or (not is_frame):
-                        _, p = _read_index(payload, p)
-                    continue
-
-                b1 = payload[p + 1]
-                p += 2
-                is_seg_rel = bool((b0 >> 6) & 1)
-                loc = (b0 >> 2) & 0x0F
-                rec_off = ((b0 & 0x03) << 8) | b1
-
-                fixdat = payload[p]
-                p += 1
-                f_bit = (fixdat >> 7) & 1
-                frame_method = (fixdat >> 4) & 0x07
-                t_bit = (fixdat >> 3) & 1
-                p_bit = (fixdat >> 2) & 1
-                target_method = fixdat & 0x03
-
-                if f_bit or t_bit:
-                    raise NotImplementedError("OMF THREAD references in FIXUPP not implemented")
-
-                frame_datum = None
-                if frame_method in (0, 1, 2):
-                    frame_datum, p = _read_index(payload, p)
-
-                target_datum, p = _read_index(payload, p)
-
-                displacement = 0
-                if p_bit == 0:
-                    displacement = struct.unpack_from("<H", payload, p)[0]
-                    p += 2
-
-                sym_name = None
-                if target_method == 2 and 1 <= target_datum <= len(mod.extdefs):
-                    sym_name = mod.extdefs[target_datum - 1]
-
-                fixup = OmfFixup(
-                    offset=last_ledata_off + rec_off,
-                    loc=loc,
-                    is_seg_relative=is_seg_rel,
-                    frame_method=frame_method,
-                    frame_datum=frame_datum,
-                    target_method=target_method,
-                    target_datum=target_datum,
-                    displacement=displacement,
-                    symbol_name=sym_name,
-                )
-                mod.seg_fixups.setdefault(last_ledata_seg, []).append(fixup)
-
-        pos = rec_end + 1
-
-    return mod
+@dataclass(frozen=True)
+class _Reference:
+    address: SymbolBinding | None
+    frame: _Frame | None
 
 
-# ============================================================================
-# 4. Bidirectional OMF-to-MZ Verifier
-# ============================================================================
+def _reference(binding: SymbolBinding | None) -> _Reference:
+    if binding is None:
+        return _Reference(None, None)
+    frame = binding.segment if binding.frame_segment is None else binding.frame_segment
+    return _Reference(binding, _Frame(frame, binding.relocatable))
 
-def verify_routine(
-    mz: MzImage,
-    spec: RoutineSpec,
-    cand_bytes: bytes,
-    cand_fixups: List[OmfFixup],
-    symbols: Dict[str, SymbolBinding],
-) -> VerificationResult:
-    """
-    Verify candidate OMF code bytes + fixups against an MZ target routine.
 
-    Returns:
-      - MATCH: Every byte, symbol binding, inline addend, rel16 displacement,
-               and loader relocation site agrees in both directions.
-      - MISMATCH: Proven difference in length, bytes, operand value,
-                  relocation site set, or out-of-bounds fixup.
-      - INCONCLUSIVE: Unresolved symbol binding or unsupported fixup form.
-    """
-    target_bytes, target_relocs = mz.slice_routine(spec)
-    reasons: List[str] = []
-    inconclusive_reasons: List[str] = []
+@dataclass(frozen=True)
+class _Bindings:
+    symbols: Mapping[str, SymbolBinding]
+    source: SymbolBinding | None
+    obj: OmfModule | None = None
+    segments: Mapping[int, SymbolBinding] = field(default_factory=dict)
+    groups: Mapping[int, SymbolBinding] = field(default_factory=dict)
 
-    if len(cand_bytes) != len(target_bytes):
-        reasons.append(
-            f"Length mismatch: candidate={len(cand_bytes)} bytes, target={len(target_bytes)} bytes"
-        )
-        return VerificationResult(VerdictStatus.MISMATCH, reasons=reasons)
+    def segment(self, index: int) -> _Reference:
+        binding = self.segments.get(index)
+        if binding is None and self.obj is not None:
+            definition = self.obj.segments[index - 1]
+            if definition.absolute_frame is not None:
+                binding = SymbolBinding(definition.absolute_frame, definition.absolute_offset or 0, False)
+        return _reference(binding)
 
-    # Track bytes owned by fixups and expected MZ loader-relocation sites
-    covered_bytes: Set[int] = set()
-    expected_relocs: Set[int] = set()
-
-    for fx in cand_fixups:
-        w = fx.width
-        if w == 0:
-            inconclusive_reasons.append(
-                f"Unsupported FIXUPP loc={fx.loc} at +0x{fx.offset:04X}"
-            )
-            continue
-
-        if fx.offset < 0 or fx.offset + w > len(cand_bytes):
-            reasons.append(
-                f"Out-of-bounds FIXUPP at +0x{fx.offset:04X} (width={w}, len={len(cand_bytes)})"
-            )
-            continue
-
-        for i in range(fx.offset, fx.offset + w):
-            if i in covered_bytes:
-                reasons.append(f"Overlapping FIXUPP at +0x{i:04X}")
-            covered_bytes.add(i)
-
-        # Resolve symbol binding
-        if fx.target_method != 2 or fx.symbol_name is None:
-            inconclusive_reasons.append(
-                f"Non-EXTDEF fixup target_method={fx.target_method} at +0x{fx.offset:04X}"
-            )
-            continue
-
-        binding = symbols.get(fx.symbol_name)
-        if binding is None:
-            inconclusive_reasons.append(
-                f"Unresolved symbol '{fx.symbol_name}' at +0x{fx.offset:04X}"
-            )
-            continue
-
-        # Compute expected target operand(s) including LEDATA inline addends
-        if fx.loc in (1, 5):  # 16-bit OFFSET
-            inline_addend = struct.unpack_from("<H", cand_bytes, fx.offset)[0]
-            actual_word = struct.unpack_from("<H", target_bytes, fx.offset)[0]
-
-            if not fx.is_seg_relative:
-                # Self-relative near CALL/JMP: displacement from END of 2-byte operand
-                next_ip = (spec.offset + fx.offset + 2) & 0xFFFF
-                target_ip = (binding.offset + fx.displacement + inline_addend) & 0xFFFF
-                expected_word = (target_ip - next_ip) & 0xFFFF
-            else:
-                # Segment-relative 16-bit offset (e.g., DS-relative global or offset)
-                expected_word = (binding.offset + fx.displacement + inline_addend) & 0xFFFF
-
-            if actual_word != expected_word:
-                reasons.append(
-                    f"OFFSET mismatch at +0x{fx.offset:04X} ({fx.symbol_name}): "
-                    f"expected 0x{expected_word:04X}, target has 0x{actual_word:04X}"
-                )
-
-        elif fx.loc == 2:  # 16-bit BASE (segment)
-            if not fx.is_seg_relative:
-                inconclusive_reasons.append(f"Self-relative BASE fixup at +0x{fx.offset:04X}")
+    def external(self, index: int, name: str | None) -> _Reference:
+        local = self.obj is not None and index in self.obj.local_externals
+        if not local and name in self.symbols:
+            return _reference(self.symbols[name])
+        if self.obj is None or name is None:
+            return _Reference(None, None)
+        for public in self.obj.publics:
+            if public.name != name or public.local != local:
                 continue
-            inline_addend = struct.unpack_from("<H", cand_bytes, fx.offset)[0]
-            actual_seg = struct.unpack_from("<H", target_bytes, fx.offset)[0]
-            expected_seg = (binding.segment + inline_addend) & 0xFFFF
-            expected_relocs.add(fx.offset)
+            if public.segment:
+                base = self.segment(public.segment)
+                frame = _reference(self.groups.get(public.group)).frame if public.group else base.frame
+                if base.address is None:
+                    return _Reference(None, frame)
+                offset = base.address.offset + public.offset
+                if offset > 0xFFFF:
+                    return _Reference(None, frame)
+                return _Reference(replace(base.address, offset=offset), frame)
+            if public.absolute_frame is not None and not public.group:
+                return _reference(SymbolBinding(public.absolute_frame, public.offset, False))
+        return _Reference(None, None)
 
-            if actual_seg != expected_seg:
-                reasons.append(
-                    f"BASE segment mismatch at +0x{fx.offset:04X} ({fx.symbol_name}): "
-                    f"expected 0x{expected_seg:04X}, target has 0x{actual_seg:04X}"
-                )
+    def reference(self, method: int, datum: int | None, name: str | None = None) -> _Reference:
+        if datum is None:
+            return _Reference(None, None)
+        if method == 0:
+            return self.segment(datum)
+        if method == 1:
+            return _reference(self.groups.get(datum))
+        if method == 2:
+            if name is None and self.obj is not None:
+                name = self.obj.extdefs[datum - 1]
+            return self.external(datum, name)
+        if method == 3:
+            return _reference(SymbolBinding(datum, 0, False))
+        return _Reference(None, None)
 
-        elif fx.loc == 3:  # 16:16 FAR POINTER (offset + segment)
-            if not fx.is_seg_relative:
-                inconclusive_reasons.append(f"Self-relative POINTER fixup at +0x{fx.offset:04X}")
+    def frame(self, fixup: OmfFixup, target: _Reference) -> _Frame | None:
+        if fixup.frame_method == 4:
+            return _reference(self.source).frame
+        if fixup.frame_method == 5:
+            return target.frame
+        return self.reference(fixup.frame_method, fixup.frame_datum).frame
+
+
+@dataclass
+class _Comparison:
+    mz: MzImage
+    spec: RoutineSpec
+    candidate: bytes
+    target: bytes
+    reasons: list[tuple[int, str]] = field(default_factory=list)
+    uncertain: list[str] = field(default_factory=list)
+    unknown: set[int] = field(default_factory=set)
+    covered: set[int] = field(default_factory=set)
+    expected_sites: Counter[int] = field(default_factory=Counter)
+    maybe_sites: set[int] = field(default_factory=set)
+    fixup_details: dict[int, str] = field(default_factory=dict)
+
+    def unknown_span(self, start: int, end: int, reason: str) -> None:
+        self.uncertain.append(reason)
+        self.unknown.update(range(start, end))
+        # A relocation word may also start one byte before the uncertain span.
+        self.maybe_sites.update(range(start - 1, end))
+
+    def check_operand(self, offset: int, width: int, value: int, label: str) -> None:
+        expected = value.to_bytes(width, 'little')
+        actual = self.target[offset:offset + width]
+        if actual != expected:
+            first = next(i for i, (a, b) in enumerate(zip(expected, actual)) if a != b)
+            self.reasons.append((offset + first, f"{label} mismatch at +0x{offset:04X}: "
+                                 f"expected 0x{value:0{width * 2}X}, target has "
+                                 f"0x{int.from_bytes(actual, 'little'):0{width * 2}X}"))
+
+    def result(self) -> VerificationResult:
+        target_sites = self.mz._relocation_counts(self.spec)
+        for site in sorted(target_sites.keys() | self.expected_sites.keys()):
+            actual, expected = target_sites[site], self.expected_sites[site]
+            if actual == expected or site in self.maybe_sites:
                 continue
-            inline_off, inline_seg = struct.unpack_from("<HH", cand_bytes, fx.offset)
-            actual_off, actual_seg = struct.unpack_from("<HH", target_bytes, fx.offset)
+            label = ("Target has MZ relocation(s) absent in candidate" if actual > expected else
+                     "Candidate expects MZ relocation(s) absent in target")
+            self.reasons.append((site, f"{label}: {site:+#06x} (target {actual}, candidate {expected})"))
+        if not self.reasons:
+            if self.uncertain:
+                return VerificationResult(VerdictStatus.INCONCLUSIVE, self.uncertain,
+                                          list(dict.fromkeys(self.fixup_details.values())))
+            return VerificationResult(VerdictStatus.MATCH)
 
-            expected_off = (binding.offset + fx.displacement + inline_off) & 0xFFFF
-            expected_seg = (binding.segment + inline_seg) & 0xFFFF
-            expected_relocs.add(fx.offset + 2)  # Segment half requires MZ relocation
+        self.reasons.sort(key=lambda item: item[0])
+        first = self.reasons[0][0]
+        window_start, window_end = max(0, first - 8), min(len(self.target), first + 9)
+        image_address = self.spec.image_offset + first
+        logical_offset = self.spec.offset + first
+        segment = self.spec.segment
+        if logical_offset < 0:
+            segment, logical_offset = divmod(image_address, 16)
+        diagnostics = [
+            f"First divergence at MZ file 0x{self.mz.header_bytes + image_address:X}, "
+            f"{segment:04X}:{logical_offset:04X} ({first:+#06x} in {self.spec.name})",
+            f"Unmasked instruction/data bytes +0x{window_start:X}..+0x{window_end:X}: "
+            f"OBJ [{self.candidate[window_start:window_end].hex(' ').upper()}], "
+            f"MZ [{self.target[window_start:window_end].hex(' ').upper()}]",
+            f"Loader relocation sites (relative offset: multiplicity), "
+            f"OBJ {dict(sorted(self.expected_sites.items()))}, MZ {dict(sorted(target_sites.items()))}",
+        ]
+        if first in self.fixup_details:
+            diagnostics.append(self.fixup_details[first])
+        diagnostics.extend(detail for detail in dict.fromkeys(self.fixup_details.values()) if detail not in diagnostics)
+        return VerificationResult(VerdictStatus.MISMATCH,
+                                  [reason for _, reason in self.reasons] + self.uncertain, diagnostics)
 
-            if actual_off != expected_off or actual_seg != expected_seg:
-                reasons.append(
-                    f"FAR PTR mismatch at +0x{fx.offset:04X} ({fx.symbol_name}): "
-                    f"expected {expected_seg:04X}:{expected_off:04X}, "
-                    f"target has {actual_seg:04X}:{actual_off:04X}"
-                )
+
+def _comparison(mz: MzImage, spec: RoutineSpec, candidate: bytes) -> _Comparison:
+    target, _ = mz.slice_routine(spec)
+    return _Comparison(mz, spec, candidate, target)
+
+
+def _at(fixup: OmfFixup) -> str:
+    return f"at +0x{fixup.offset:04X}"
+
+
+def _compare_offset(result: _Comparison, fixup: OmfFixup, target: SymbolBinding,
+                    frame: _Frame | None, width: int) -> None:
+    offset = fixup.offset
+    inline = result.candidate[offset:offset + width]
+    if fixup.is_seg_relative:
+        if frame is None:
+            return
+        logical = target.linear + fixup.displacement - frame.linear
+        if target.relocatable != frame.relocatable or not 0 <= logical <= 0xFFFF:
+            result.reasons.append((offset, f"Target outside 16-bit frame {_at(fixup)}"))
+            return
+        value = logical + int.from_bytes(inline, 'little')
+    else:
+        # rel16 can wrap IP, but the resolved destination must first be in the caller's CS.
+        target_linear = target.linear + fixup.displacement + int.from_bytes(inline, 'little', signed=True)
+        target_ip = target_linear - result.spec.segment * 16
+        if not target.relocatable or not 0 <= target_ip <= 0xFFFF:
+            result.reasons.append((offset, f"Near target is unreachable in caller's CS {_at(fixup)}"))
+            return
+        if frame is not None and (not frame.relocatable or not 0 <= target_linear - frame.linear <= 0xFFFF
+                                  or not 0 <= result.spec.image_offset + offset - frame.linear <= 0xFFFF):
+            result.reasons.append((offset, f"Self-relative FIXUPP falls outside its declared frame {_at(fixup)}"))
+            return
+        next_ip = result.spec.offset + offset + width
+        value = target_ip - next_ip
+        signed_delta = (value + 0x8000) % 0x10000 - 0x8000
+        if width == 1 and not -128 <= signed_delta <= 127:
+            result.reasons.append((offset, f"Near target is outside rel8 reach {_at(fixup)}"))
+            return
+    result.check_operand(offset, width, value & ((1 << (width * 8)) - 1), "OFFSET")
+
+
+def _compare_fixup(result: _Comparison, fixup: OmfFixup, bindings: _Bindings) -> None:
+    offset, loc, width = fixup.offset, fixup.loc, fixup.width
+    end = offset + width
+    if offset < 0 or end > len(result.candidate):
+        result.reasons.append((max(0, offset), f"Out-of-bounds FIXUPP {_at(fixup)} (width {width})"))
+        return
+    if not width:
+        result.unknown_span(0, len(result.candidate), f"Unsupported FIXUPP loc={loc} {_at(fixup)}")
+        return
+    if result.covered.intersection(range(offset, end)):
+        result.reasons.append((offset, f"Overlapping FIXUPP {_at(fixup)}"))
+        return
+    result.covered.update(range(offset, end))
+    if result.unknown.intersection(range(offset, end)):
+        result.unknown_span(offset, end, f"FIXUPP intersects unverified bytes {_at(fixup)}")
+        return
+    if loc not in (0, 1, 2, 3, 5) or (loc in (2, 3) and not fixup.is_seg_relative):
+        result.unknown_span(offset, end, f"Unsupported FIXUPP loc={loc}, M={int(fixup.is_seg_relative)} {_at(fixup)}")
+        return
+
+    target = bindings.reference(fixup.target_method, fixup.target_datum, fixup.symbol_name)
+    frame = bindings.frame(fixup, target)
+    name = fixup.symbol_name or f"method {fixup.target_method}, datum {fixup.target_datum}"
+    target_label = (f"{target.address.segment:04X}:{target.address.offset:04X}"
+                    if target.address is not None else "unresolved")
+    frame_label = f"{frame.segment:04X} ({'relocatable' if frame.relocatable else 'absolute'})" if frame else "unresolved"
+    detail = (f"FIXUPP {_at(fixup)} ({name}), target {target_label}, "
+              f"frame method {fixup.frame_method} datum {fixup.frame_datum} = {frame_label}, "
+              f"displacement 0x{fixup.displacement:04X}, original OBJ operand "
+              f"[{result.candidate[offset:end].hex(' ').upper()}], "
+              f"unmasked MZ operand [{result.target[offset:end].hex(' ').upper()}]")
+    for i in range(offset, end):
+        result.fixup_details[i] = detail
+
+    if target.address is None:
+        result.uncertain.append(f"Unresolved symbol or target ({name}) {_at(fixup)}")
+    if frame is None:
+        result.uncertain.append(f"Unresolved frame method {fixup.frame_method} datum {fixup.frame_datum} {_at(fixup)}")
+    if loc != 2 and target.address is not None:
+        _compare_offset(result, fixup, target.address, frame, 1 if loc == 0 else 2)
+    if loc in (2, 3):
+        site = offset if loc == 2 else offset + 2
+        if frame is None:
+            result.maybe_sites.add(site)
+            return
+        if frame.relocatable:
+            result.expected_sites[site] += 1
+        inline_segment = int.from_bytes(result.candidate[site:site + 2], 'little')
+        result.check_operand(site, 2, (frame.segment + inline_segment) & 0xFFFF,
+                             "BASE segment" if loc == 2 else "FAR PTR segment")
+
+
+def _compare(result: _Comparison, fixups: list[OmfFixup], bindings: _Bindings) -> VerificationResult:
+    if len(result.candidate) != len(result.target):
+        boundary = min(len(result.candidate), len(result.target))
+        result.reasons.append((boundary, f"Length mismatch: candidate={len(result.candidate)} bytes, "
+                               f"target={len(result.target)} bytes"))
+        return result.result()
+    for fixup in fixups:
+        _compare_fixup(result, fixup, bindings)
+    for offset, (candidate, target) in enumerate(zip(result.candidate, result.target)):
+        if offset not in result.covered and offset not in result.unknown and candidate != target:
+            result.reasons.append((offset, f"Byte mismatch at +0x{offset:04X}: "
+                                   f"candidate=0x{candidate:02X}, target=0x{target:02X}"))
+    return result.result()
+
+
+def verify_routine(mz: MzImage, spec: RoutineSpec, cand_bytes: bytes, cand_fixups: list[OmfFixup],
+                   symbols: Mapping[str, SymbolBinding]) -> VerificationResult:
+    """Compare a flat buffer whose bytes are known and whose fixups are already rebased.
+
+    Object file callers should use ``verify_object_range`` for record coverage and
+    SEGDEF/GRPDEF fixups.
+    """
+    return _compare(_comparison(mz, spec, cand_bytes), cand_fixups,
+                    _Bindings(symbols, SymbolBinding(spec.segment, 0)))
+
+
+def verify_object_range(mz: MzImage, spec: RoutineSpec, obj: OmfModule, segment: int | str,
+                        offset: int, symbols: Mapping[str, SymbolBinding], *,
+                        segments: Mapping[int, SymbolBinding] | None = None,
+                        groups: Mapping[int, SymbolBinding] | None = None) -> VerificationResult:
+    """Compare an OBJ contribution slice at its independently established MZ address.
+
+    Keys in ``segments`` and ``groups`` are this OBJ's one-based indices. A segment
+    binding denotes the start of the OBJ contribution within the linked segment.
+    The selected contribution's binding can be inferred from ``spec`` and ``offset``.
+    """
+    if isinstance(segment, str):
+        matches = [i for i, name in enumerate(obj.segdefs, 1) if name == segment]
+        if len(matches) != 1:
+            raise ValueError(f"Expected a unique OMF segment named {segment!r}, found {len(matches)}")
+        segment = matches[0]
+    if not 1 <= segment <= len(obj.segments):
+        raise ValueError(f"Invalid OMF SEGDEF index {segment}")
+    end = offset + spec.length
+    if not 0 <= offset <= end <= obj.segments[segment - 1].length:
+        raise ValueError(f"Routine {spec.name} out of OMF SEGDEF {segment} bounds")
+    target, _ = mz.slice_routine(spec)
+    placements = dict(segments or {})
+    source = placements.get(segment)
+    if source is None and spec.offset >= offset:
+        source = placements[segment] = SymbolBinding(spec.segment, spec.offset - offset)
+
+    # The zero padding here gives unknown bytes a position. Only decoded data records
+    # can make those positions eligible for comparison.
+    candidate = bytes(obj.seg_data.get(segment, b'')[offset:end]).ljust(spec.length, b'\0')
+    result = _Comparison(mz, spec, candidate, target)
+    if source is None:
+        result.uncertain.append(f"Missing linked placement for source SEGDEF {segment}")
+    elif not source.relocatable or source.linear + offset != spec.image_offset:
+        result.reasons.append((0, f"Source SEGDEF {segment} starts at {source.segment:04X}:{source.offset:04X}, "
+                               f"which places the slice outside its expected MZ address"))
+    for issue in obj.issues:
+        if issue.segment in (None, segment):
+            start = max(offset, issue.start)
+            issue_end = min(end, issue.end) if issue.end is not None else end
+            if start < issue_end:
+                result.unknown_span(start - offset, issue_end - offset, issue.reason)
+
+    cursor = offset
+    covered = sorted((max(offset, d.start), min(end, d.end)) for d in obj.data_records
+                     if d.segment == segment and d.decoded and offset < d.end and d.start < end)
+    for start, stop in [*covered, (end, end)]:
+        if start > cursor and any(i - offset not in result.unknown for i in range(cursor, start)):
+            result.unknown_span(cursor - offset, start - offset,
+                                f"Missing LEDATA coverage at SEGDEF {segment} 0x{cursor:X}..0x{start:X}")
+        cursor = stop
+
+    fixups = []
+    for fixup in obj.seg_fixups.get(segment, []):
+        start, stop = fixup.offset, fixup.offset + fixup.width
+        if offset >= stop or start >= end:
+            continue
+        if start < offset or stop > end:
+            result.unknown_span(max(start, offset) - offset, min(stop, end) - offset,
+                                f"FIXUPP at SEGDEF {segment}:0x{start:X} crosses the slice boundary")
         else:
-            inconclusive_reasons.append(
-                f"Unhandled FIXUPP loc={fx.loc} at +0x{fx.offset:04X}"
-            )
-
-    # Compare all ordinary (non-fixup) bytes strictly
-    for i in range(len(target_bytes)):
-        if i in covered_bytes:
-            continue
-        if cand_bytes[i] != target_bytes[i]:
-            reasons.append(
-                f"Byte mismatch at +0x{i:04X}: "
-                f"candidate=0x{cand_bytes[i]:02X}, target=0x{target_bytes[i]:02X}"
-            )
-
-    # Bidirectional loader-relocation check (only if no inconclusive fixups hide relocs)
-    if not inconclusive_reasons:
-        missing_in_cand = sorted(target_relocs - expected_relocs)
-        extra_in_cand = sorted(expected_relocs - target_relocs)
-        if missing_in_cand:
-            sites = ", ".join(f"+0x{x:04X}" for x in missing_in_cand)
-            reasons.append(f"Target has MZ relocation(s) absent in candidate: {sites}")
-        if extra_in_cand:
-            sites = ", ".join(f"+0x{x:04X}" for x in extra_in_cand)
-            reasons.append(f"Candidate expects MZ relocation(s) absent in target: {sites}")
-
-    if reasons:
-        return VerificationResult(VerdictStatus.MISMATCH, reasons=reasons)
-    if inconclusive_reasons:
-        return VerificationResult(VerdictStatus.INCONCLUSIVE, reasons=inconclusive_reasons)
-    return VerificationResult(VerdictStatus.MATCH)
-
-
-# ============================================================================
-# 5. Synthetic OMF & MZ Builders (For Mutation Testing)
-# ============================================================================
-
+            fixups.append(replace(fixup, offset=start - offset))
+    return _compare(result, fixups, _Bindings(symbols, source, obj, placements, groups or {}))
 def _omf_record(rec_type: int, payload: bytes) -> bytes:
     rec_len = len(payload) + 1
     header = struct.pack("<BH", rec_type, rec_len)
@@ -455,7 +477,8 @@ def build_synthetic_mz(load_image: bytes, relocs: List[Tuple[int, int]]) -> byte
 
     header = bytearray(header_size)
     header[0:2] = b"MZ"
-    struct.pack_into("<HH", header, 6, len(relocs), e_cparhdr)
+    pages, final_page = divmod(header_size + len(load_image), 512)
+    struct.pack_into("<HHHH", header, 2, final_page, pages + bool(final_page), len(relocs), e_cparhdr)
     struct.pack_into("<H", header, 24, e_lfarlc)
     header[e_lfarlc : e_lfarlc + len(reloc_table)] = reloc_table
     return bytes(header) + load_image
@@ -467,6 +490,7 @@ def build_synthetic_omf(code: bytes, extdefs: List[str], fixups: List[Tuple[int,
     fixups: list of (offset, loc, is_seg_rel, extdef_1based_idx, displacement)
     """
     recs = []
+    recs.append(_omf_record(0x80, _omf_str("synthetic")))
     recs.append(_omf_record(0x96, _omf_str("") + _omf_str("CODE")))  # LNAMES
     recs.append(_omf_record(0x98, bytes([0x48]) + struct.pack("<H", len(code)) + bytes([2, 1, 1])))  # SEGDEF
 
@@ -493,102 +517,6 @@ def build_synthetic_omf(code: bytes, extdefs: List[str], fixups: List[Tuple[int,
     return b"".join(recs)
 
 
-# ============================================================================
-# 6. Mutation Test Suite
-# ============================================================================
-
-class TestOmfMzVerifier(unittest.TestCase):
-    def setUp(self) -> None:
-        # Routine at CS=0x0010, IP=0x0100 (load-image offset = 0x0200)
-        self.spec = RoutineSpec(name="test_fn", segment=0x0010, offset=0x0100, length=15)
-        self.symbols = {
-            "_callee_a": SymbolBinding(segment=0x0010, offset=0x0400),
-            "_callee_b": SymbolBinding(segment=0x0010, offset=0x0500),
-            "_global_arr": SymbolBinding(segment=0x0020, offset=0x0050),
-            "_far_helper": SymbolBinding(segment=0x0030, offset=0x0012),
-        }
-
-        # Target machine code (15 bytes):
-        # +0x00: B8 20 00       MOV AX, seg _global_arr   (MZ reloc at +0x01)
-        # +0x03: E8 FA 02       CALL near _callee_a       (next_ip=0x0106, 0x0400-0x0106 = 0x02FA)
-        # +0x06: A1 54 00       MOV AX, [_global_arr + 4] (0x0050 + inline addend 4 = 0x0054)
-        # +0x09: 9A 12 00 30 00 CALL far 0030:0012        (MZ reloc at +0x0C)
-        # +0x0E: C3             RET
-        target_code = bytes([
-            0xB8, 0x20, 0x00,
-            0xE8, 0xFA, 0x02,
-            0xA1, 0x54, 0x00,
-            0x9A, 0x12, 0x00, 0x30, 0x00,
-            0xC3,
-        ])
-
-        load_image = bytearray(0x0200) + target_code
-        # MZ relocations at (0x0010, 0x0101) and (0x0010, 0x010C)
-        mz_bytes = build_synthetic_mz(bytes(load_image), [(0x0010, 0x0101), (0x0010, 0x010C)])
-        self.mz = parse_mz_exe(mz_bytes)
-
-        # Matching candidate LEDATA (with inline addend 0x0004 at +0x07)
-        self.good_cand = bytes([
-            0xB8, 0x00, 0x00,
-            0xE8, 0x00, 0x00,
-            0xA1, 0x04, 0x00,
-            0x9A, 0x00, 0x00, 0x00, 0x00,
-            0xC3,
-        ])
-        self.extdefs = ["_global_arr", "_callee_a", "_far_helper", "_callee_b"]
-        self.good_fixups = [
-            (0x01, 2, True, 1, 0),   # BASE _global_arr
-            (0x04, 1, False, 2, 0),  # NEAR_REL _callee_a
-            (0x07, 1, True, 1, 0),   # DATA_OFF _global_arr (+ inline addend 4)
-            (0x0A, 3, True, 3, 0),   # FAR PTR _far_helper
-        ]
-
-    def _run_omf(self, code: bytes, fixups: list) -> VerificationResult:
-        obj = parse_omf_obj(build_synthetic_omf(code, self.extdefs, fixups))
-        return verify_routine(
-            self.mz, self.spec, bytes(obj.seg_data[1]), obj.seg_fixups.get(1, []), self.symbols
-        )
-
-    def test_clean_match(self) -> None:
-        res = self._run_omf(self.good_cand, self.good_fixups)
-        self.assertEqual(res.status, VerdictStatus.MATCH, res.reasons)
-
-    def test_missing_candidate_segment_reloc_fails(self) -> None:
-        # Target has MZ reloc at +0x01 (MOV AX, seg), candidate emits literal MOV AX, 0x0020
-        mut_code = bytearray(self.good_cand)
-        mut_code[1:3] = struct.pack("<H", 0x0020)
-        mut_fixups = [f for f in self.good_fixups if f[0] != 0x01]
-        res = self._run_omf(bytes(mut_code), mut_fixups)
-        self.assertEqual(res.status, VerdictStatus.MISMATCH)
-        self.assertTrue(any("absent in candidate" in r for r in res.reasons))
-
-    def test_swapped_near_callee_fails(self) -> None:
-        # Swap _callee_a (idx 2) -> _callee_b (idx 4)
-        mut_fixups = [(o, l, m, 4 if o == 0x04 else idx, d) for (o, l, m, idx, d) in self.good_fixups]
-        res = self._run_omf(self.good_cand, mut_fixups)
-        self.assertEqual(res.status, VerdictStatus.MISMATCH)
-        self.assertTrue(any("OFFSET mismatch" in r for r in res.reasons))
-
-    def test_wrong_inline_addend_fails(self) -> None:
-        # Change inline addend from +4 to +6
-        mut_code = bytearray(self.good_cand)
-        mut_code[7:9] = struct.pack("<H", 0x0006)
-        res = self._run_omf(bytes(mut_code), self.good_fixups)
-        self.assertEqual(res.status, VerdictStatus.MISMATCH)
-        self.assertTrue(any("OFFSET mismatch" in r for r in res.reasons))
-
-    def test_unresolved_symbol_is_inconclusive(self) -> None:
-        partial_syms = {k: v for k, v in self.symbols.items() if k != "_callee_a"}
-        obj = parse_omf_obj(build_synthetic_omf(self.good_cand, self.extdefs, self.good_fixups))
-        res = verify_routine(self.mz, self.spec, bytes(obj.seg_data[1]), obj.seg_fixups[1], partial_syms)
-        self.assertEqual(res.status, VerdictStatus.INCONCLUSIVE)
-
-    def test_out_of_bounds_fixup_fails(self) -> None:
-        bad_fixups = self.good_fixups + [(0x0E, 1, True, 1, 0)]  # 2-byte fixup at last byte
-        res = self._run_omf(self.good_cand, bad_fixups)
-        self.assertEqual(res.status, VerdictStatus.MISMATCH)
-        self.assertTrue(any("Out-of-bounds" in r for r in res.reasons))
-
-
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    import unittest
+    unittest.main(module='test_verifier', verbosity=2)

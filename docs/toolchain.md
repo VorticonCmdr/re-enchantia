@@ -2,6 +2,10 @@
 
 The strongest reconstruction is hand-written 16-bit x86 assembly linked with Borland Turbo Link. The exact assembler and linker releases remain unresolved. No conventional C or C++ runtime was identified.
 
+## Reconstruction result
+
+[Full assembly builds](../re/tools.md) using TASM 2.51, 3.0 and 3.1 with TLINK 4.0 all reproduce every byte of the supplied CURSE.EXE. Their object files differ. The TASM 2.51 and TLINK 4.0 combination is a reproducible choice. The original source syntax, use of assembler macros and exact historical versions remain unknown.
+
 ## Evidence from this installation
 
 All addresses below are hexadecimal file offsets.

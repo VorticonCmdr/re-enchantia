@@ -41,4 +41,4 @@ Run `npm test`. Synthetic tests run everywhere. The corpus test runs when `game/
 
 ## DOS reconstruction research
 
-The [assembly-first blueprint](re/blueprint.md) covers the original `CURSE.EXE`. Run `python3 -B re/check_target.py` from the project root to verify the local release, loader relocations and first routine boundaries. This check is independent of the viewer.
+The [assembly-first blueprint](re/blueprint.md) and [source guide](re/assembly.md) cover `CURSE.EXE`. With the [DOS tools](re/tools.md) available, run `python3 -B re/build.py` to assemble and link without the original. Run `python3 -B re/verify.py --clean` to reproduce the build twice and compare with your local release. The viewer and its static build are independent of this workflow.

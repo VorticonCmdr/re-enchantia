@@ -2,20 +2,45 @@
 
 The goal is a readable 16-bit assembly project that builds a byte-for-byte copy of the supplied DOS `CURSE.EXE`. Work on this executable alone. Keep the original in `game/` as a read-only reference. A clean build must succeed without reading it. Only the analysis and comparison steps need the original.
 
-**Current state.** Two routines have verified reference ranges. No reconstructed bytes have been credited. The first milestone is a 144-byte input module, followed by a startup block that exercises real relocations.
+**Result.** Two independent source-only builds produced equivalent object records and byte-identical detailed maps and executables. TASM can vary the [order of public definitions](tools.md#object-record-order). The complete file matches the release below, including all 28 relocation records in order. [Source guide](assembly.md) covers the four modules, naming conventions, data formats and evidence limits. The names and module boundaries are reconstructed.
 
-## Start here
+## Build and verify
 
-From the repository root, run these checks with Python 3.
+Use Python 3.10 or later. Supply the local emu2 runner, TASM 2.51 and TLINK 4.0 as described in [tool setup and probes](tools.md). The build uses only the assembly tree, the symbol catalog and the two Python build scripts. Generated files stay in ignored `re/work/`.
 
 ```sh
-python3 -B re/check_target.py
-python3 -B re/omf_mz_verifier.py
+python3 -B re/build.py
+python3 -B re/verify.py --existing
 ```
 
-The [reference check](check_target.py) validates the executable hash, image layout, entry point, relocation values and two direct calls into the [routine manifest](manifest.json). It currently expects relocation-free routines with a known near caller. Extend those checks when adding other kinds of entries. The [verifier](omf_mz_verifier.py) runs six synthetic tests. It still has the correctness gaps described in phase 1.
+[Build](build.py) writes `re/work/build/CURSE.EXE`. [Verification](verify.py) checks the source listings, the [manifest](manifest.json), the [object and link map](verify_link.py), the complete header and the full file against the original. Run `python3 -B re/verify.py` for the incremental build and verification together.
 
-Keep the reference check, object comparison and whole-file comparison separate. A valid reference hash establishes which release we are studying. Only the latter two comparisons measure reconstruction progress.
+For the full reproduction test, start at the repository root.
+
+```sh
+python3 -B -m unittest discover -s re
+python3 -B re/check_target.py
+python3 -B re/probes/run.py
+python3 -B re/verify_input.py
+python3 -B re/verify.py --clean
+node re/smoke/play.mjs re/work/build/CURSE.EXE
+```
+
+The [reference check](check_target.py) needs only the supplied release. [Phase 3](input.md) uses a separate partial link. The [DOSBox route](smoke/README.md) additionally needs the game data, Sound Blaster configuration and Node emulator. The route passed for the original and the rebuilt file, with nine visual checkpoints through the guard corridor and nonzero audio in the intro and dungeon.
+
+### Verified coverage
+
+| Check | Result |
+| --- | ---: |
+| Instruction bytes | 57,876 in 19,169 instructions |
+| Embedded data in the code segment | 4,348 bytes |
+| Initialized data segment | 48,870 bytes |
+| Union of verified image ranges | 111,094 of 111,094 bytes |
+| Header | 512 of 512 bytes |
+| Direct near calls and dispatch tables | 689 and 7 |
+| Assembler bindings and OMF fixups | 1,718 and 9,411 |
+
+All byte ranges are covered. The meanings of some fields, animation commands and apparently unused code paths remain uncertain. Keep the distinction between byte equality and interpretation when extending this work.
 
 ## Reference layout
 
@@ -41,9 +66,9 @@ Keep a copy of the original ordered relocation records in the local analysis ind
 
 ## Phase 1 — Prove the verifier
 
-Begin with small, independently linked test objects. Use a known link map and explicit symbol bindings. Compare both the original operands and the positions that DOS relocates. The existing synthetic tests are a starting point.
+Begin with small, independently linked test objects. Use a known link map and explicit symbol bindings. Compare both the original operands and the positions that DOS relocates. The [verifier tests](test_verifier.py) retain these cases, and [tool tests](test_tools.py) exercise a real two-object specimen.
 
-| Test to add | Required result |
+| Regression test | Required result |
 | --- | --- |
 | Move a near callee from `0000:7957` to `0001:7957` without changing the operand | Reject the old match. The new physical target is 16 bytes farther away. |
 | Change a data reference's frame while keeping its target fixed | Recalculate the offset in the new frame or report an unresolved frame. |
@@ -52,14 +77,14 @@ Begin with small, independently linked test objects. Use a known link map and ex
 | Insert a hole, a crossing fixup, a threaded reference or an unsupported record | Never certify guessed bytes. Diagnose invalid input or return an inconclusive verdict. |
 | Corrupt the MZ page count or place a relocation outside the declared image | Reject the malformed input before comparing routines. |
 
-Implement the missing pieces in this order.
+The [OMF parser](omf_records.py) and [range verifier](omf_mz_verifier.py) enforce these checks.
 
 1. Bound the MZ image by its page count and final-page length. Validate header, relocation table, word boundaries and any trailing data. Keep duplicate records visible.
 2. Preserve OMF segment lengths, alignment, combine rules, group membership, record coverage and public/external symbols. Resolve FIXUPP threads and handle SEGDEF, GRPDEF and EXTDEF targets. Unsupported records affecting a candidate must prevent a match.
 3. Map each object's segment contributions to the linked addresses. Resolve frame and target independently. Include explicit displacements and inline addends. For far pointers check both words and require a loader relocation on the segment word when relocatable.
 4. For a near call, determine the target in the caller's CS before calculating the displacement. Check reachability before truncating to 16 bits. Compare all ordinary bytes exactly. Require relocation equality in both directions, including at the edges of slices.
 
-Use the startup call as a worked test. The instruction at file `0x027E` has IP `007E`. The operand starts at `007F`, the next IP is `0081` and the target IP is `7957`. The expected displacement is `7957h - 0081h = 78D6h`. Moving the target up one paragraph changes it to `78E6h`. The current verifier ignores that paragraph change.
+Use the startup call as a worked test. The instruction at file `0x027E` has IP `007E`. The operand starts at `007F`, the next IP is `0081` and the target IP is `7957`. The expected displacement is `7957h - 0081h = 78D6h`. Moving the target up one paragraph changes it to `78E6h`. The regression test rejects a candidate that ignores that paragraph change.
 
 **Verdict order.** A proven difference wins **MISMATCH**. If no difference is proven but any byte, binding, frame or relocation remains uncertain, return **INCONCLUSIVE**. Only complete agreement earns **MATCH**. On a difference, show the first divergent file and logical addresses, unmasked instructions, original operands, resolved bindings and relocation sites.
 
@@ -69,7 +94,7 @@ Use the startup call as a worked test. The instruction at file `0x027E` has IP `
 
 The [toolchain evidence](../docs/toolchain.md) supports hand-written 8086 code and Borland TLINK. The header marker alone cannot distinguish TLINK 3.0 from 4.0. Treat the assembler release as an open research question.
 
-Start with TASM 2.51 and TLINK 4.0 where available. Compare TASM 2.0 and TLINK 3.0, then cross-pair the tools when their object formats permit. Keep one variable fixed while changing the other. Record missing tools as untested. If multiple pairings produce identical evidence, choose a reproducible build configuration and retain the tie in the historical record.
+The selected build uses TASM 2.51 and TLINK 4.0. TASM 3.0 and 3.1 also reproduced the complete file with this linker. Compare TASM 2.0 and TLINK 3.0, then cross-pair the tools when their object formats permit. Keep one variable fixed while changing the other. Record missing tools as untested. If multiple pairings produce identical evidence, choose a reproducible build configuration and retain the tie in the historical record.
 
 Use the small-probe and caching strategy from [flagprobe](flagprobe.md). For this target retain assembly routines, port I/O and segment changes in the sample. Reserve the C compiler matrix for a range with independent evidence of compiled code.
 
@@ -87,7 +112,7 @@ Assemble each small source in an isolated DOS working directory. Keep source, co
 
 ## Phase 3 — Reconstruct the first module
 
-Use explicit 8086 instructions, named labels and documented register contracts. The proposed module name `joystick` is an organizational choice. The original source-file boundaries are unknown.
+Use explicit 8086 instructions, named labels and documented register contracts. The module name `joystick` is an organizational choice. The original source-file boundaries are unknown.
 
 | Routine | CS:IP | File range, end excluded | Bytes | Near caller IP |
 | --- | --- | --- | ---: | --- |
