@@ -900,3 +900,17 @@ dialog::backdrop {
     display: none;
   }
 }
+.play-link {
+  justify-content: center;
+  gap: 7px;
+  padding: 0 12px;
+  text-decoration: none;
+  color: var(--gold);
+  border-color: #59462d;
+  background: var(--tint);
+}
+.play-link:hover { background: #463824; }
+@media (max-width: 1030px) {
+  .play-link { width: 37px; padding: 0; }
+  .play-link span { display: none; }
+}

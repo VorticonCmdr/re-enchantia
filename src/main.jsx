@@ -8,6 +8,7 @@ import {
   ChevronRight,
   CircleHelp,
   FolderOpen,
+  Gamepad2,
   Grid2X2,
   Image,
   Keyboard,
@@ -282,6 +283,10 @@ function App() {
             e.target.value = ''
           }}
         />
+        <a className="button play-link" href="./game.html" aria-label="Play game" title="Play game">
+          <Gamepad2 size={18} />
+          <span>Play</span>
+        </a>
         <button
           className="button open"
           onClick={choose}

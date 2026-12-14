@@ -6,3 +6,5 @@ game/
 /re/work/
 __pycache__/
 .DS_Store
+/target/
+/web/engine.wasm

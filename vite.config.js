@@ -5,6 +5,7 @@ import path from 'node:path'
 // Development only. No imports of game files, so they never enter dist/.
 export default defineConfig({
   base: './',
+  build: { rollupOptions: { input: ['index.html', 'game.html'] } },
   server: { fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/game/**'] } },
   plugins: [
     {

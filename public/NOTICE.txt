@@ -1,0 +1,7 @@
+This player uses nuked-opl3 version 0.1.0 for FM audio.
+Nuked OPL3 Copyright (C) 2013-2020 Nuke.YKT
+Copyright (C) 2026 Tony Gies (Rust port)
+
+Nuked OPL3 is distributed under the GNU Lesser General Public License,
+version 2.1 or any later version, without warranty. See LGPL-2.1.txt.
+Source code: https://crates.io/crates/nuked-opl3/0.1.0
