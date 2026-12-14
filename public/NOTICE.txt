@@ -5,3 +5,11 @@ Copyright (C) 2026 Tony Gies (Rust port)
 Nuked OPL3 is distributed under the GNU Lesser General Public License,
 version 2.1 or any later version, without warranty. See LGPL-2.1.txt.
 Source code: https://crates.io/crates/nuked-opl3/0.1.0
+
+Original player, viewer and tooling code © 2026 Valentin Pletzer.
+See LICENSE.txt for the MIT License and THIRD-PARTY.txt for dependencies.
+The MIT License excludes Curse of Enchantia, its assets, and the reconstructed
+game code and data, including translated forms.
+
+Source and build instructions
+https://github.com/VorticonCmdr/re-enchantia

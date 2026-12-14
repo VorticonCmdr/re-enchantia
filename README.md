@@ -1,6 +1,8 @@
 # Enchantia Asset Explorer and Game Player
 
-Explore or play the DOS edition of *Curse of Enchantia* (Core Design, 1992). [Asset Explorer](index.html) and [Game Player](game.html) read the original binary files in memory. Neither writes to the game directory.
+Explore or play the DOS edition of *Curse of Enchantia* (Core Design, 1992). [Asset Explorer](https://vorticoncmdr.github.io/re-enchantia/) and [Game Player](https://vorticoncmdr.github.io/re-enchantia/game.html) read the original binary files in memory. Neither writes to the game directory.
+
+Bring your own copy of the game. On GitHub Pages, choose the installation folder containing `CURSE.EXE` and `DATA`. The browser reads the files locally.
 
 ## Run on a trusted LAN
 
@@ -52,7 +54,7 @@ npm run build
 npm run preview
 ```
 
-Publish only the contents of `dist/` as the Pages artifact. Vite uses relative asset URLs so the site can live under a repository subpath. The build contains the viewer, player, compiled game logic, fonts, icons and license notices. Original game files are excluded, and `game/` is ignored by Git. Check redistribution rights for the reconstructed game logic before publishing the player.
+The [Pages workflow](.github/workflows/pages.yml) builds on pushes to `main` and publishes only `dist/`. Vite uses relative asset URLs so the site can live under a repository subpath. The build contains the viewer, player, compiled game logic, fonts, icons and license notices. Original game files are excluded, and `game/` is ignored by Git.
 
 On a static site, use **Open game folder** in the player or **Open folder** in the viewer and select the installed game directory containing `CURSE.EXE` and `DATA`. Selecting just `DATA` works for the asset files. Some assembled layouts require the executable. Folder selection uses the browser's directory picker. The viewer reads supported files locally without uploading them. Reloading the static site requires selecting the folder again.
 
@@ -65,3 +67,11 @@ Run `npm test`. Synthetic tests run everywhere. The corpus test runs when `game/
 ## DOS reconstruction research
 
 The [assembly-first blueprint](re/blueprint.md) and [source guide](re/assembly.md) cover `CURSE.EXE`. With the [DOS tools](re/tools.md) available, run `python3 -B re/build.py` to assemble and link without the original. Run `python3 -B re/verify.py --clean` to reproduce the build twice and compare with your local release. The viewer and its static build are independent of this workflow.
+
+## License
+
+Valentin Pletzer’s original code for the explorer, player, Rust runtime and research tools is available under the [MIT License](LICENSE).
+
+The MIT grant excludes *Curse of Enchantia*, its game data and assets, and the reconstructed game code and tables in [re/asm](re/asm), including their translated forms. Those materials remain the property of their respective rights holders. This is an independent research project.
+
+Third-party libraries, fonts and icons retain their own licenses. See the [audio notice](public/NOTICE.txt) and the [dependency notices](https://vorticoncmdr.github.io/re-enchantia/THIRD-PARTY.txt) included in the site build.

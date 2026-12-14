@@ -1,10 +1,12 @@
 {
   "name": "enchantia-explorer",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
+    "postbuild": "node scripts/site-notices.mjs",
     "preview": "vite preview --host 0.0.0.0",
     "test": "node --test",
     "build:game": "node scripts/build-game.mjs",
