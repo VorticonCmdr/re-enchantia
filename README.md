@@ -38,3 +38,7 @@ In the static viewer, use **Open folder** and select the installed game director
 ## Verification
 
 Run `npm test`. Synthetic tests run everywhere. The corpus test runs when `game/DATA` is present and expects this release's 192 files. See [format notes](docs/formats.md) for the decoding details and known limits.
+
+## DOS reconstruction research
+
+The [assembly-first blueprint](re/blueprint.md) covers the original `CURSE.EXE`. Run `python3 -B re/check_target.py` from the project root to verify the local release, loader relocations and first routine boundaries. This check is independent of the viewer.

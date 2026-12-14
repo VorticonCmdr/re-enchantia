@@ -1,52 +1,124 @@
-A reusable blueprint for taking a stripped 16-bit DOS binary to a byte-exact, matching reconstruction.
+# Reconstructing CURSE.EXE in 8086 assembly
 
-Phase 0: Target Triage & Toolchain Lock
+The goal is a readable 16-bit assembly project that builds a byte-for-byte copy of the supplied DOS `CURSE.EXE`. Work on this executable alone. Keep the original in `game/` as a read-only reference. A clean build must succeed without reading it. Only the analysis and comparison steps need the original.
 
-Establish ground truth before writing any game code or automation.
+**Current state.** Two routines have verified reference ranges. No reconstructed bytes have been credited. The first milestone is a 144-byte input module, followed by a startup block that exercises real relocations.
 
-⚬ Identify binary format & layout: Determine whether the target is a plain MZ executable, an NE segmented executable, or an overlay-based binary. Unpack any executable compression (LZEXE, PKLITE, EXEPACK) first and verify the unpacked binary runs identically.
-⚬ Fingerprint the exact toolchain: Pin the compiler, minor version, linker, and memory model (Tiny, Small, Medium, Compact, Large, Huge) using runtime signatures, copyright strings, floating-point stubs, and prologue/epilogue conventions.
-⚬ Lock compiler flags with micro-probes: Compile 5–10 line test snippets (for vs. while, switch jump tables, signed/unsigned division, struct copies) against candidate optimization flags until baseline codegen matches the target binary.
-⚬ Filter runtime & middleware noise: Match standard compiler .LIB routines (startup, malloc, string/math helpers) and third-party drivers (sound, decompression) early so you never waste time reconstructing boilerplate.
+## Start here
 
-Phase 1: Target Indexing & Manifest Setup
+From the repository root, run these checks with Python 3.
 
-Separate static target facts from your decompilation loop so the verifier stays fast and deterministic.
+```sh
+python3 -B re/check_target.py
+python3 -B re/omf_mz_verifier.py
+```
 
-⚬ Create a routine manifest (manifest.json): Record each routine's segment, offset, independently verified byte length, and target module/translation unit.
-⚬ Index target bytes and relocations once: Pre-parse the target executable into a fast lookup structure:
-  ⚬ For MZ: Map each seg:off relocation entry to its load-image offset (16 * seg + off), add 16 * e_cparhdr for the file offset, and subtract the routine's file start to get slice-relative relocation indices.
-  ⚬ For NE: Index per-segment relocation tables and resolve additive chains into exact site maps.
-⚬ Initialize a central symbol table (symbols.json): Track known function addresses, global data offsets, and segment bases. Start sparse and grow it as routines are solved.
+The [reference check](check_target.py) validates the executable hash, image layout, entry point, relocation values and two direct calls into the [routine manifest](manifest.json). It currently expects relocation-free routines with a known near caller. Extend those checks when adding other kinds of entries. The [verifier](omf_mz_verifier.py) runs six synthetic tests. It still has the correctness gaps described in phase 1.
 
-Phase 2: Verification Harness & Self-Testing
+Keep the reference check, object comparison and whole-file comparison separate. A valid reference hash establishes which release we are studying. Only the latter two comparisons measure reconstruction progress.
 
-Build and prove the verifier before trusting it on real game code.
+## Reference layout
 
-⚬ Headless execution wrapper: Run the vintage compiler via a fast user-space DOS runner compatible with your host (e.g., emu2 on macOS/Linux; dosemu2 if DPMI/286+ protected mode is required) with compiler binaries and scratch files on a RAM disk.
-⚬ Full OMF .OBJ parser: Extract LEDATA at its declared segment offset and retain complete FIXUPP metadata (location, width, mode, frame, target, displacement) plus any inline addends encoded in LEDATA.
-⚬ Sound 3-state comparator:
-  ⚬ Compare non-fixup bytes strictly.
-  ⚬ For each fixup, compute the exact expected target operand from symbols.json (including rel16 end-of-instruction displacement math (callee_ip - (routine_ip + off + 2)) & 0xFFFF and inline addends).
-  ⚬ Enforce bidirectional loader-relocation equality (expected_reloc_sites == target_reloc_sites).
-  ⚬ Return MATCH (all bytes, bindings, and relocations verified), MISMATCH (proven difference or out-of-bounds fixup), or INCONCLUSIVE (unresolved symbol binding or unsupported fixup type).
-  ⚬ Disassemble unmasked original bytes with fixup/symbol annotations only on MISMATCH.
-⚬ Mutation-test the verifier: Micro-link a tiny synthetic module with known layout, assert MATCH, then intentionally break it (swap two callees, drop a segment fixup, alter an inline addend) and assert MISMATCH.
-⚬ Benchmark the loop: Measure cold and warm p50/p95 latency from edited source to final verdict on your actual host machine.
+| Property | Supplied release |
+| --- | --- |
+| SHA-256 | `f2c0046e07b25f408516edae5d6a66c06107971fb95c55ed770fa52a6b4ecd8d` |
+| File | 111,606 bytes, plain DOS MZ |
+| Header and load image | 512 bytes and 111,094 bytes |
+| Entry CS:IP | `0000:001A`, file `0x021A` |
+| Initial SS:SP | `1B20:0400`, relative to the load base |
+| Relocation directory | File `0x003E`, 28 entries, all patched words initially `0x0F31` |
+| Initial data segment | `0F31:0000`, file `0xF510` |
 
-Phase 3: Bottom-Up Reconstruction Loop
+Segment and offset strings are hexadecimal and relative to the DOS load base. Lengths are decimal bytes. Use half-open ranges. For example, the entry point lies 26 bytes into the load image. Preserve the preceding code-segment data when laying out the first module.
 
-Work systematically to minimize register-allocation guesswork.
+```text
+image offset = 16 * segment + offset
+file offset  = 0x200 + image offset
+relative relocation site = 16 * relocation.segment + relocation.offset - routine image offset
+```
 
-1. Attack in dependency order: Start with leaf functions (zero callees) to lock down global variable types and struct field offsets. Group work by .OBJ module/segment to preserve static data and constant-pool ordering.
-2. Maintain shared headers (types.h / globals.h): Fix struct layouts and integer signedness early; one corrected field width often snaps multiple downstream routines into a match.
-3. Keep a compiler-quirk log (QUIRKS.md): Document non-obvious source idioms required to coax exact instruction selection (e.g., register variable ordering, loop inversion triggers, cast idioms).
-4. Automate with guardrails (if using AI agents): Expose the verifier as a single CLI/MCP tool. Forbid inline assembly, raw byte emission, and per-function flag overrides in the harness so MATCH always means genuine source-level equivalence.
+Keep a copy of the original ordered relocation records in the local analysis index. A set of sites is useful for routine checks but discards ordering, duplicates and alternate segment:offset encodings that matter for file equality.
 
-Phase 4: Module Linking & Regression Gates
+## Phase 1 — Prove the verifier
 
-Transition from isolated routine matches to a working, reproducible binary.
+Begin with small, independently linked test objects. Use a known link map and explicit symbol bindings. Compare both the original operands and the positions that DOS relocates. The existing synthetic tests are a starting point.
 
-⚬ Parallel regression gate: Run all MATCH routines across CPU cores on every header or shared-type change (verify.py --all) to catch accidental regressions immediately.
-⚬ Module-level link checks: Periodically link completed .OBJ files together with the original linker to verify cross-function call distances, segment packing, and static data layout.
-⚬ Milestone tracking: Track progress by bytes matched per segment (matched_bytes / total_game_bytes) rather than function count, keeping INCONCLUSIVE routines visibly separated from verified MATCH routines.
+| Test to add | Required result |
+| --- | --- |
+| Move a near callee from `0000:7957` to `0001:7957` without changing the operand | Reject the old match. The new physical target is 16 bytes farther away. |
+| Change a data reference's frame while keeping its target fixed | Recalculate the offset in the new frame or report an unresolved frame. |
+| Remove a required segment relocation and leave an unrelated call unresolved | Report the proven relocation mismatch. |
+| Move a routine away from offset zero in an OBJ and split it over two LEDATA records | Recover the precise slice and rebase its fixups once. |
+| Insert a hole, a crossing fixup, a threaded reference or an unsupported record | Never certify guessed bytes. Diagnose invalid input or return an inconclusive verdict. |
+| Corrupt the MZ page count or place a relocation outside the declared image | Reject the malformed input before comparing routines. |
+
+Implement the missing pieces in this order.
+
+1. Bound the MZ image by its page count and final-page length. Validate header, relocation table, word boundaries and any trailing data. Keep duplicate records visible.
+2. Preserve OMF segment lengths, alignment, combine rules, group membership, record coverage and public/external symbols. Resolve FIXUPP threads and handle SEGDEF, GRPDEF and EXTDEF targets. Unsupported records affecting a candidate must prevent a match.
+3. Map each object's segment contributions to the linked addresses. Resolve frame and target independently. Include explicit displacements and inline addends. For far pointers check both words and require a loader relocation on the segment word when relocatable.
+4. For a near call, determine the target in the caller's CS before calculating the displacement. Check reachability before truncating to 16 bits. Compare all ordinary bytes exactly. Require relocation equality in both directions, including at the edges of slices.
+
+Use the startup call as a worked test. The instruction at file `0x027E` has IP `007E`. The operand starts at `007F`, the next IP is `0081` and the target IP is `7957`. The expected displacement is `7957h - 0081h = 78D6h`. Moving the target up one paragraph changes it to `78E6h`. The current verifier ignores that paragraph change.
+
+**Verdict order.** A proven difference wins **MISMATCH**. If no difference is proven but any byte, binding, frame or relocation remains uncertain, return **INCONCLUSIVE**. Only complete agreement earns **MATCH**. On a difference, show the first divergent file and logical addresses, unmasked instructions, original operands, resolved bindings and relocation sites.
+
+**Exit criterion.** The clean synthetic module passes, every mutation gives the intended verdict, and comparisons agree with an actual linked specimen. Preserve the failing cases as regression tests.
+
+## Phase 2 — Compare assemblers and linkers independently
+
+The [toolchain evidence](../docs/toolchain.md) supports hand-written 8086 code and Borland TLINK. The header marker alone cannot distinguish TLINK 3.0 from 4.0. Treat the assembler release as an open research question.
+
+Start with TASM 2.51 and TLINK 4.0 where available. Compare TASM 2.0 and TLINK 3.0, then cross-pair the tools when their object formats permit. Keep one variable fixed while changing the other. Record missing tools as untested. If multiple pairings produce identical evidence, choose a reproducible build configuration and retain the tie in the historical record.
+
+Use the small-probe and caching strategy from [flagprobe](flagprobe.md). For this target retain assembly routines, port I/O and segment changes in the sample. Reserve the C compiler matrix for a range with independent evidence of compiled code.
+
+| Probe | Compare |
+| --- | --- |
+| Register moves, zeroing, immediate arithmetic and accumulator loads | Opcode direction, immediate width, short forms and segment overrides |
+| Two delay jumps to the following instructions and conditional branches across short range limits | Jump widths, relaxation, inverted conditions and pass settings |
+| Near procedures, locals, register saves and shared exits | Explicit instructions versus automatically emitted prologues and epilogues |
+| Two objects with near calls, SEG, OFFSET, group-relative references and a far pointer | OMF fields, inline addends, linked operands and loader sites |
+| Multiple code/data contributions, alignment gaps, uninitialized data and stack | Segment order, padding, minimum allocation, SS:SP, header bytes and relocation order |
+
+Assemble each small source in an isolated DOS working directory. Keep source, command lines, runner version, tool hashes and observations reproducible. Save listings and OBJ files before linking. Link the same objects with each candidate and compare the map and MZ separately. Cache by source, includes, tool hashes, options and object order. Measure cold and warm timings before optimizing the runner.
+
+**Exit criterion.** Pick a working assembler/linker pair that passes the object and link tests. Document the settings and any unresolved alternatives. A compatible build is useful even if the historical version stays unknown.
+
+## Phase 3 — Reconstruct the first module
+
+Use explicit 8086 instructions, named labels and documented register contracts. The proposed module name `joystick` is an organizational choice. The original source-file boundaries are unknown.
+
+| Routine | CS:IP | File range, end excluded | Bytes | Near caller IP |
+| --- | --- | --- | ---: | --- |
+| `read_joystick_buttons` | `0000:69BE` | `0x6BBE–0x6BCD` | 15 | `8C62` |
+| `read_joystick_axes` | `0000:69CD` | `0x6BCD–0x6C4E` | 129 | `8C70` |
+
+1. Start with the button reader. Preserve DX, the port read, both delay jumps and the mask in AL. Compare all 15 bytes and require zero fixups and zero loader relocations.
+2. Trace the axis reader through both exits. Record its local stack slots, register saves, CX/DX outputs and carry flag. The branch at IP `6A14` reaches `6A4B` beyond the first RET. Include that path and its jump back to the shared epilogue.
+3. Assemble the two procedures consecutively. Verify their individual ranges and the combined 144 bytes. Check that the second entry is exactly 15 bytes after the first. Verify both incoming near calls once the caller is reconstructed.
+4. Exercise relocation handling on the startup block from file `0x021A` through `0x0280` inclusive. This is a 103-byte prefix ending after a call. Its segment words at image offsets `002C` and `0034` are at block-relative offsets `+12h` and `+1Ah`. Bind the configuration filename at `0F31:0DFD` and the call at `0000:007E` symbolically.
+
+**Exit criterion.** Obtain independent object and linked comparisons for the input module, then verify both relocations and the call in the startup prefix. A partial link may use a documented test layout. Exclude all test scaffolding from progress.
+
+## Phase 4 — Expand by dependency and preserve layout
+
+- Grow [manifest.json](manifest.json) with independently checked boundaries, callers, module, evidence and range hashes. Track code, tables, strings, padding and unknown intervals separately. Follow branches, interrupt vectors and indirect tables before declaring an end. Keep shared tails under a single owner.
+- Create `re/symbols.json` as bindings are established. Record the logical segment, offset, frame, kind and evidence for each name. Include the load-relative data base, code-segment variables, far pointers and handler addresses. Generate shared assembler declarations from these bindings.
+- Keep readable sources under `re/asm/`, probe sources under `re/probes/` and tool settings and observations beside them. Keep vintage binaries, temporary files, listings, generated indexes and linked output under ignored `re/work/`.
+- Work outward from leaves to callers. For each procedure document register and stack inputs, outputs, flags, preserved registers, segment assumptions and timing-sensitive behavior. Use the [asset format findings](../docs/formats.md) to cross-check file I/O, decompression, sprite, palette and audio routines.
+- Prefer mnemonics for instructions and symbolic operands for addresses. Use data directives for identified data and evidenced padding. Never count original byte slices, opaque binary includes, placeholder bodies or post-link patches as reconstructed code.
+- Record every toolchain quirk with a minimal reproducer. Keep one build configuration per evidenced module. Recheck all dependent ranges after any change to symbols, includes, ordering or alignment.
+
+## Phase 5 — Prove the full build
+
+Track the union of verified image ranges against 111,094 bytes. Report code and data separately, list unresolved ranges and keep header equality as a separate check. During development, compare each module's contributions, its incoming calls and the affected relocation entries after every link.
+
+For the final test, build twice from clean directories without access to the reference file. Compare the two results, then compare the rebuilt file with the supplied executable from the repository root.
+
+```sh
+cmp game/CURSE.EXE re/work/build/CURSE.EXE
+shasum -a 256 game/CURSE.EXE re/work/build/CURSE.EXE
+```
+
+Completion requires identical 111,606-byte files, including the header, ordered relocation records and padding. As a separate behavior check, run the result in an isolated DOS environment with a disposable copy of the data. Exercise startup, input, room changes, graphics and audio. Keep the original installation untouched.

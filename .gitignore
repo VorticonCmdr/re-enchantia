@@ -1,4 +1,8 @@
 node_modules/
 dist/
+# Original DOS game and disc image
 game/
+# Local toolchains, generated objects, listings and linked images
+/re/work/
+__pycache__/
 .DS_Store

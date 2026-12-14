@@ -1,0 +1,26 @@
+{
+  "target": "game/CURSE.EXE",
+  "sha256": "f2c0046e07b25f408516edae5d6a66c06107971fb95c55ed770fa52a6b4ecd8d",
+  "routines": [
+    {
+      "name": "read_joystick_buttons",
+      "module": "joystick",
+      "segment": "0000",
+      "offset": "69BE",
+      "length": 15,
+      "caller_ip": "8C62",
+      "sha256": "100150dda1aba5492b064d80ee881d2519844c7e79cb11fbbb126202ab3be885",
+      "evidence": "Direct near call. Saves DX, reads port 201h, returns the complemented button bits in AL. Near return immediately before the next entry."
+    },
+    {
+      "name": "read_joystick_axes",
+      "module": "joystick",
+      "segment": "0000",
+      "offset": "69CD",
+      "length": 129,
+      "caller_ip": "8C70",
+      "sha256": "7205bf6661ce63fa1ac051ea2286c12ae3c2d42e9d8d71f251d32e6a063ecbcc",
+      "evidence": "Direct near call. The branch at 6A14 reaches the carry-set exit at 6A4B after the near return. The exit jumps back to the shared epilogue."
+    }
+  ]
+}
